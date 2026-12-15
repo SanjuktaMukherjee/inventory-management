@@ -25,7 +25,7 @@
               </tr>
             </thead>
             <tbody>
-              <tr v-for="(q, index) in quarterlyData" :key="index">
+              <tr v-for="q in quarterlyData" :key="q.quarter">
                 <td><strong>{{ q.quarter }}</strong></td>
                 <td>{{ q.total_orders }}</td>
                 <td>${{ formatNumber(q.total_revenue) }}</td>
@@ -48,7 +48,7 @@
         </div>
         <div class="chart-container">
           <div class="bar-chart">
-            <div v-for="(month, index) in monthlyData" :key="index" class="bar-wrapper">
+            <div v-for="month in monthlyData" :key="month.month" class="bar-wrapper">
               <div class="bar-container">
                 <div
                   class="bar"
@@ -79,7 +79,7 @@
               </tr>
             </thead>
             <tbody>
-              <tr v-for="(month, index) in monthlyData" :key="index">
+              <tr v-for="(month, index) in monthlyData" :key="month.month">
                 <td><strong>{{ formatMonth(month.month) }}</strong></td>
                 <td>{{ month.order_count }}</td>
                 <td>${{ formatNumber(month.revenue) }}</td>
@@ -213,6 +213,8 @@ export default {
 
     formatNumber(num) {
       console.log('Formatting number:', num)
+      // Guard against null/undefined/NaN to prevent toString() crash
+      if (num == null || isNaN(num)) return '0.00'
       // Format number with commas
       var str = num.toString()
       var parts = str.split('.')
@@ -241,6 +243,8 @@ export default {
 
     formatMonth(monthStr) {
       console.log('Formatting month:', monthStr)
+      // Guard against null/undefined to prevent split() crash
+      if (!monthStr) return '-'
       // Convert YYYY-MM to readable format
       var parts = monthStr.split('-')
       var year = parts[0]

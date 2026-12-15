@@ -3,6 +3,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from typing import List, Optional
 from pydantic import BaseModel
 from mock_data import inventory_items, orders, demand_forecasts, backlog_items, spending_summary, monthly_spending, category_spending, recent_transactions, purchase_orders
+import uuid
+from datetime import datetime, timedelta
 
 app = FastAPI(title="Factory Inventory Management System")
 
@@ -80,6 +82,7 @@ class Order(BaseModel):
     actual_delivery: Optional[str] = None
     warehouse: Optional[str] = None
     category: Optional[str] = None
+    source: Optional[str] = None  # "restock" for orders placed via the Restocking tab
 
 class DemandForecast(BaseModel):
     id: str
@@ -89,6 +92,10 @@ class DemandForecast(BaseModel):
     forecasted_demand: int
     trend: str
     period: str
+    # Extended fields added for restocking budget calculations
+    unit_cost: Optional[float] = None
+    quantity_on_hand: Optional[int] = None
+    reorder_point: Optional[int] = None
 
 class BacklogItem(BaseModel):
     id: str
@@ -119,6 +126,51 @@ class CreatePurchaseOrderRequest(BaseModel):
     unit_cost: float
     expected_delivery_date: str
     notes: Optional[str] = None
+
+# Simplified purchase order request matching the frontend's field names
+class NewPurchaseOrderRequest(BaseModel):
+    backlog_item_id: Optional[str] = None
+    sku: Optional[str] = None
+    quantity: int
+    supplier: str
+    notes: Optional[str] = None
+
+class Task(BaseModel):
+    id: str
+    title: str
+    priority: str  # high/medium/low
+    due_date: str
+    completed: bool
+
+class CreateTaskRequest(BaseModel):
+    title: str
+    priority: str
+    due_date: str
+
+# In-memory tasks list — not loaded from a JSON file so changes survive within a session
+tasks = [
+    {
+        "id": "task-001",
+        "title": "Review low stock alerts",
+        "priority": "high",
+        "due_date": "2025-10-15",
+        "completed": False
+    },
+    {
+        "id": "task-002",
+        "title": "Approve Q4 purchase orders",
+        "priority": "high",
+        "due_date": "2025-10-20",
+        "completed": False
+    },
+    {
+        "id": "task-003",
+        "title": "Update warehouse inventory counts",
+        "priority": "medium",
+        "due_date": "2025-10-31",
+        "completed": False
+    }
+]
 
 # API endpoints
 @app.get("/")
@@ -303,6 +355,136 @@ def get_monthly_trends():
     result = list(months.values())
     result.sort(key=lambda x: x['month'])
     return result
+
+# Tasks CRUD — stored in the module-level `tasks` list; changes last only for the server's lifetime
+@app.get("/api/tasks", response_model=List[Task])
+def get_tasks():
+    """Get all tasks"""
+    return tasks
+
+@app.post("/api/tasks", response_model=Task)
+def create_task(task_data: CreateTaskRequest):
+    """Create a new task"""
+    new_task = {
+        "id": str(uuid.uuid4()),
+        "title": task_data.title,
+        "priority": task_data.priority,
+        "due_date": task_data.due_date,
+        "completed": False
+    }
+    tasks.append(new_task)
+    return new_task
+
+@app.patch("/api/tasks/{task_id}", response_model=Task)
+def toggle_task(task_id: str):
+    """Toggle the completed status of a task"""
+    task = next((t for t in tasks if t["id"] == task_id), None)
+    if not task:
+        raise HTTPException(status_code=404, detail=f"Task {task_id} not found")
+    task["completed"] = not task["completed"]
+    return task
+
+@app.delete("/api/tasks/{task_id}")
+def delete_task(task_id: str):
+    """Delete a task by ID"""
+    task_index = next((i for i, t in enumerate(tasks) if t["id"] == task_id), None)
+    if task_index is None:
+        raise HTTPException(status_code=404, detail=f"Task {task_id} not found")
+    tasks.pop(task_index)
+    return {"message": "Task deleted successfully"}
+
+# Purchase order endpoints — appends to the shared `purchase_orders` list from mock_data and
+# mutates the matching backlog item in-place so the /api/backlog has_purchase_order flag reflects new POs
+@app.post("/api/purchase-orders", response_model=PurchaseOrder)
+def create_purchase_order(po_data: NewPurchaseOrderRequest):
+    """Create a purchase order and mark the corresponding backlog item as having a PO"""
+    # Resolve backlog_item_id from sku when only sku is provided
+    backlog_item_id = po_data.backlog_item_id
+    if not backlog_item_id and po_data.sku:
+        matched = next((item for item in backlog_items if item.get("item_sku") == po_data.sku), None)
+        if matched:
+            backlog_item_id = matched["id"]
+
+    if not backlog_item_id:
+        raise HTTPException(status_code=400, detail="Either backlog_item_id or sku must be provided")
+
+    # Mark the backlog item so /api/backlog reflects the new PO immediately
+    for item in backlog_items:
+        if item["id"] == backlog_item_id:
+            item["has_purchase_order"] = True
+            break
+
+    new_po = {
+        "id": str(uuid.uuid4()),
+        "backlog_item_id": backlog_item_id,
+        "supplier_name": po_data.supplier,
+        "quantity": po_data.quantity,
+        "unit_cost": 0.0,
+        "expected_delivery_date": (datetime.now() + timedelta(days=14)).strftime("%Y-%m-%d"),
+        "status": "Pending",
+        "created_date": datetime.now().strftime("%Y-%m-%d"),
+        "notes": po_data.notes
+    }
+    purchase_orders.append(new_po)
+    return new_po
+
+@app.get("/api/purchase-orders/{backlog_item_id}", response_model=PurchaseOrder)
+def get_purchase_order_by_backlog_item(backlog_item_id: str):
+    """Get the purchase order associated with a specific backlog item"""
+    po = next((po for po in purchase_orders if po["backlog_item_id"] == backlog_item_id), None)
+    if not po:
+        raise HTTPException(status_code=404, detail=f"No purchase order found for backlog item {backlog_item_id}")
+    return po
+
+# Restocking order models — separate from purchase orders; these create real order entries
+class RestockItem(BaseModel):
+    sku: str
+    name: str
+    quantity: int
+    unit_cost: float
+
+class RestockOrderRequest(BaseModel):
+    items: List[RestockItem]
+    total_value: float
+    warehouse: Optional[str] = None
+
+# Restocking endpoints — restock orders are written into the shared `orders` list so
+# the Orders tab picks them up automatically via /api/orders
+@app.post("/api/restocking/orders", response_model=Order)
+def create_restock_order(request: RestockOrderRequest):
+    """Submit a restocking order. Creates a Processing order with 7-day lead time."""
+    order_id = str(uuid.uuid4())
+    order_number = f"RST-{order_id[:8].upper()}"
+    now = datetime.now()
+    new_order = {
+        "id": order_id,
+        "order_number": order_number,
+        "customer": "Internal Restock",
+        "items": [
+            {
+                "sku": item.sku,
+                "name": item.name,
+                "quantity": item.quantity,
+                "unit_price": item.unit_cost
+            }
+            for item in request.items
+        ],
+        "status": "Processing",
+        "order_date": now.isoformat(),
+        "expected_delivery": (now + timedelta(days=7)).isoformat(),
+        "total_value": round(request.total_value, 2),
+        "actual_delivery": None,
+        "warehouse": request.warehouse,
+        "category": None,
+        "source": "restock"
+    }
+    orders.append(new_order)
+    return new_order
+
+@app.get("/api/restocking/orders", response_model=List[Order])
+def get_restock_orders():
+    """Return all orders that were placed via the Restocking tab."""
+    return [o for o in orders if o.get("source") == "restock"]
 
 if __name__ == "__main__":
     import uvicorn

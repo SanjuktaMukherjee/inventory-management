@@ -286,13 +286,6 @@
       @close="showBacklogModal = false"
     />
 
-    <PurchaseOrderModal
-      :is-open="showPOModal"
-      :backlog-item="selectedBacklogForPO"
-      :mode="poModalMode"
-      @close="showPOModal = false"
-      @po-created="handlePOCreated"
-    />
   </div>
 </template>
 
@@ -312,7 +305,7 @@ export default {
     BacklogDetailModal,
   },
   setup() {
-    const { t, currentCurrency, translateProductName, translateWarehouse } = useI18n()
+    const { t, currentCurrency, translateProductName, translateWarehouse, currentLocale } = useI18n()
     const loading = ref(true)
     const error = ref(null)
     const summary = ref({})
@@ -374,7 +367,12 @@ export default {
       const deliveredOrders = allOrders.value.filter(o => o.status.toLowerCase() === 'delivered')
       const onTimeDeliveries = deliveredOrders.filter(o => {
         if (o.actual_delivery && o.expected_delivery) {
-          return new Date(o.actual_delivery) <= new Date(o.expected_delivery)
+          const actual = new Date(o.actual_delivery)
+          const expected = new Date(o.expected_delivery)
+          // Guard against malformed strings like "N/A" that pass truthiness but produce NaN
+          if (!isNaN(actual.getTime()) && !isNaN(expected.getTime())) {
+            return actual <= expected
+          }
         }
         return false
       }).length
@@ -387,9 +385,12 @@ export default {
         if (o.order_date && o.actual_delivery) {
           const orderDate = new Date(o.order_date)
           const deliveryDate = new Date(o.actual_delivery)
-          const days = Math.round((deliveryDate - orderDate) / (1000 * 60 * 60 * 24))
-          totalDays += days
-          countWithDates++
+          // Guard against malformed date strings that produce NaN
+          if (!isNaN(orderDate.getTime()) && !isNaN(deliveryDate.getTime())) {
+            const days = Math.round((deliveryDate - orderDate) / (1000 * 60 * 60 * 24))
+            totalDays += days
+            countWithDates++
+          }
         }
       })
       const avgFulfillmentDays = countWithDates > 0 ? totalDays / countWithDates : 0
@@ -592,7 +593,8 @@ export default {
     })
 
     const getCircleSegment = (value) => {
-      return totalOrders.value > 0 ? (value / totalOrders.value) * 440 : 0
+      // Circumference of r=65 circle is 2*π*65 ≈ 408; must match the 408 total in stroke-dasharray
+      return totalOrders.value > 0 ? (value / totalOrders.value) * 408 : 0
     }
 
     const getStockBadge = (level) => {
@@ -634,7 +636,7 @@ export default {
 
     const formatDate = (dateString) => {
       if (!dateString) return '-'
-      const { currentLocale } = useI18n()
+      // Use currentLocale from the top-level useI18n() call; composables must not be called inside nested functions
       const locale = currentLocale.value === 'ja' ? 'ja-JP' : 'en-US'
       const date = new Date(dateString)
       return date.toLocaleDateString(locale, { month: 'short', day: 'numeric', year: 'numeric' })
